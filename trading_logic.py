@@ -1,16 +1,28 @@
 import numpy as np
 import pandas as pd
-from alpaca_trade_api.rest import REST, TimeFrame
-from config import ALPACA_API_KEY, ALPACA_SECRET_KEY, OPENAI_API_KEY
+from alpaca.data.historical import CryptoHistoricalDataClient
+from alpaca.data.requests import CryptoBarsRequest
+from alpaca.data.timeframe import TimeFrame
+from datetime import datetime, timedelta
+from config import OPENAI_API_KEY
+from settings import TRADING_ASSET_NAME, TRADING_SYMBOL
 import openai
 
 openai.api_key = OPENAI_API_KEY
-alpaca = REST(ALPACA_API_KEY, ALPACA_SECRET_KEY, paper=True)
+crypto_client = CryptoHistoricalDataClient()
 
 def fetch_price_data(symbol, timeframe=TimeFrame.Minute, limit=100):
     """Fetch recent price data for a given symbol."""
-    barset = alpaca.get_crypto_bars(symbol, timeframe).limit(limit).df
-    return barset[barset['exchange'] == 'CBSE']  # Filter for Coinbase prices
+    request_params = CryptoBarsRequest(
+        symbol_or_symbols=[symbol],
+        timeframe=timeframe,
+        start=datetime.now() - timedelta(hours=12),
+        end=datetime.now()
+    )
+    barset = crypto_client.get_crypto_bars(request_params).df
+
+    print(barset)
+    return barset[TRADING_SYMBOL]
 
 def calculate_indicators(price_data):
     """Calculate RSI and Bollinger Bands."""
@@ -33,15 +45,15 @@ def calculate_indicators(price_data):
 def openai_predict_movement(data, sentiment_score):
     """Ask OpenAI to predict movement based on indicators and sentiment."""
     prompt = f"""
-    Given the following data on Bitcoin trading:
+    Given the following data on {TRADING_ASSET_NAME} trading:
     - RSI: {data['RSI'][-1]:.2f}
     - Bollinger Bands: Upper = {data['UpperBand'][-1]:.2f}, Lower = {data['LowerBand'][-1]:.2f}, Current Price = {data['close'][-1]:.2f}
-    - Sentiment Score: {sentiment_score:.2f}
+    - Sentiment Score: {sentiment_score:.2f} (out of 0-100 where 0 is most bearish and 100 is most bullish)
     
-    Predict whether the price will go up or down, the strength of this movement, and whether it is a good time to buy or sell. Provide your answer as JSON:
+    Predict whether the price will rise or fall over the next 24 hours, the strength of this movement, and whether it is a good time to buy or sell. Provide your answer as JSON:
     {{
         "signal": "Buy/Sell",
-        "magnitude": 0.0 (strength of signal between 0 and 1)
+        "magnitude": 0.0 (strength of signal between 0 and 1, where 1 indicates buy as much as possible/sell everything and 0 indicates hold)
     }}
     """
     response = openai.Completion.create(
