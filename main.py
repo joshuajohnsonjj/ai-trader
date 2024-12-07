@@ -1,93 +1,144 @@
 import schedule
 import time
 # from analyze_sentiment import fetch_tweets, analyze_sentiment
-from trading_logic import fetch_price_data, calculate_signals
+import trading_logic
+import market_data
 from alpaca.trading.client import TradingClient
-from settings import TRADE_SIGNAL_THRESHOLD, LIQUIDATION_THRESHOLD, TRADING_SYMBOL
+from alpaca.trading.requests import LimitOrderRequest
+from alpaca.trading.enums import OrderSide, TimeInForce
+from settings import TRADE_SIGNAL_THRESHOLD, LIQUIDATION_THRESHOLD, TRADING_SYMBOL, LIMIT_ORDER_BUFFER_SPREAD_FACTOR
 from config import ALPACA_API_KEY, ALPACA_SECRET_KEY
-import pandas as pd
 
-trading_client = TradingClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
-
-# TODO cache gains value in memory potentially so we dont have to request this everytime
-def get_recent_pnl():
-    """Calculate unrealized returns and realized gains for BTC/USD over the past 30 days."""
-
-    # Fetch unrealized returns for BTC/USD position
-    unrealized_returns = 0
-    positions = trading_client.get_open_position()
-    for position in positions:
-        if position.symbol == TRADING_SYMBOL:
-            unrealized_returns += float(position.unrealized_pl)
-
-    # Fetch realized gains for BTC/USD over the past 30 days
-    realized_gains = 0
-    orders = trading_client.get_orders(side=TradingClient.OrderSide.SELL, status=TradingClient.QueryOrderStatus.CLOSED, symbols=[TRADING_SYMBOL], after=(pd.Timestamp.now() - pd.Timedelta(days=30)).isoformat())
-    for order in orders:
-        realized_gains += float(order.filled_qty) * float(order.filled_avg_price)
-
-    total_returns = unrealized_returns + realized_gains
-    print(f"Unrealized Returns: {unrealized_returns}, Realized Gains (30 days): {realized_gains}, Total Returns: {total_returns}")
-    return total_returns
+trading_client = TradingClient(ALPACA_API_KEY, ALPACA_SECRET_KEY, paper=True)
 
 def execute_trading_strategy():
     # Fetch sentiment data
     # tweets = fetch_tweets(keyword=TRADING_ASSET_NAME, count=10)
     # sentiment = analyze_sentiment(tweets)
-    sentiment_score = 80 #sentiment.get("positive", 0) - sentiment.get("negative", 0)
+    sentiment_score = 50 #sentiment.get("positive", 0) - sentiment.get("negative", 0)
     
     # Fetch price data
-    price_data = fetch_price_data(TRADING_SYMBOL)
-    
-    # Calculate signals
-    signals = calculate_signals(price_data, sentiment_score)
-    latest_signal = signals.iloc[-1]['Signal']
-    magnitude = signals.iloc[-1]['Magnitude']
+    price_data = market_data.fetch_price_and_indicator_data()
 
-    print(latest_signal, magnitude)
-    return
-    
+    # # Calculate signals
+    result = trading_logic.calculate_signals(price_data, sentiment_score)
+
     # Check unrealized returns and safeguard
-    recent_pnl = get_recent_pnl()
-    if recent_pnl <= LIQUIDATION_THRESHOLD * float(alpaca.get_account().equity):
-        print("Unrealized returns have dropped below -25%. Liquidating all holdings!")
-        positions = alpaca.list_positions()
-        # TODO probable dont need to list positions to do this
-        for position in positions:
-            if position.symbol == TRADING_SYMBOL:
-                alpaca.submit_order(
-                    symbol=TRADING_SYMBOL,
-                    qty=position.qty,
-                    side="sell",
-                    type="market",
-                    time_in_force="gtc"
-                )
-        return
+    position = trading_client.get_open_position(TRADING_SYMBOL)
+    trade_acct = trading_client.get_account()
+    
+    # recent_pnl = trading_logic.get_recent_pnl(trading_client, position)
+    # if recent_pnl <= LIQUIDATION_THRESHOLD * float(trade_acct.equity):
+    #     print(f"Unrealized returns have dropped below -{(LIQUIDATION_THRESHOLD * 100):.2f}%. Liquidating all holdings!")
+    #     best_bid, best_ask, spread = market_data.get_order_book()
+    #     limit_buffer = trading_logic.calculate_dynamic_limit_buffer(
+    #         spread,
+    #         price_data['signal_data']['ATR'].iloc[-1]
+    #     )
+    #     limit_price = best_ask + limit_buffer
+    #     limit_order_data = LimitOrderRequest(
+    #         symbol=TRADING_SYMBOL,
+    #         qty=position.qty,
+    #         side=OrderSide.SELL,
+    #         limit_price=limit_price,
+    #         time_in_force=TimeInForce.IOC
+    #     )
+
+    #     trading_client.submit_order(order_data=limit_order_data)
+    #     return
+
+    did_execute_trade_on_signal = False
     
     # Trade based on signal and magnitude
-    if magnitude >= TRADE_SIGNAL_THRESHOLD:
-        if latest_signal == 'Buy':
-            print(f"Strong Buy Signal (Magnitude: {magnitude:.2f}). Buying Bitcoin...")
-            qty = magnitude * 0.001  # Adjust for magnitude
-            alpaca.submit_order(
+    if result['magnitude'] >= TRADE_SIGNAL_THRESHOLD:
+
+        qty = trading_logic.get_order_size(
+            result['signal'],
+            result['magnitude'],
+            float(position.qty),
+            price_data['signal_data']['ATR'].iloc[-1],
+            float(trade_acct.buying_power),
+            price_data['signal_data']['close'].iloc[-1]
+        )
+
+        best_bid, best_ask, spread = market_data.get_order_book()
+
+        limit_buffer = trading_logic.calculate_dynamic_limit_buffer(
+            spread,
+            price_data['signal_data']['ATR'].iloc[-1]
+        )
+        print('limit_buffer ', limit_buffer)
+
+        if result['signal'] == 'Buy':
+            limit_price = best_bid - limit_buffer
+
+            print(f"Strong Buy Signal (Magnitude: {result['magnitude']:.2f}).")
+            print(f"Creating limit order to buy {qty:.5f} Bitcoin at worst price ${limit_price} USD for total order of {(limit_price * qty):.2f} USD...")
+
+            limit_order_data = LimitOrderRequest(
                 symbol=TRADING_SYMBOL,
                 qty=qty,
-                side="buy",
-                type="market",
-                time_in_force="gtc"
+                limit_price=limit_price,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.IOC
             )
-        elif latest_signal == 'Sell':
-            print(f"Strong Sell Signal (Magnitude: {magnitude:.2f}). Selling Bitcoin...")
-            qty = magnitude * 0.001
-            alpaca.submit_order(
+
+            # trading_client.submit_order(order_data=limit_order_data)
+            did_execute_trade_on_signal = True
+
+        elif result['signal'] == 'Sell':
+            limit_price = best_ask + limit_buffer
+
+            print(f"Strong Sell Signal (Magnitude: {result['magnitude']:.2f}).")
+            print(f"Creating limit order to sell {qty:.5f} Bitcoin at worst price ${limit_price} USD for total order of ${(limit_price * qty):.2f} USD...")
+
+            limit_order_data = LimitOrderRequest(
                 symbol=TRADING_SYMBOL,
                 qty=qty,
-                side="sell",
-                type="market",
-                time_in_force="gtc"
+                limit_price=limit_price,
+                side=OrderSide.SELL,
+                time_in_force=TimeInForce.IOC
             )
+
+            # trading_client.submit_order(order_data=limit_order_data)
+            did_execute_trade_on_signal = True
+
+        else:
+            print('Hold signal recieved.')
+
     else:
-        print(f"Holding position. Signal magnitude ({magnitude:.2f}) below threshold ({TRADE_SIGNAL_THRESHOLD}).")
+        print(f"Holding position. Signal magnitude ({result['magnitude']:.2f}) below threshold ({TRADE_SIGNAL_THRESHOLD}).")
+
+    if did_execute_trade_on_signal:
+        print('Trade executed. Process complete.')
+        return
+    
+
+    # Calculate take-profit level
+    print('Checking take-profit level.')
+    take_profit_price = trading_logic.calculate_take_profit_level(float(position.avg_entry_price), float(price_data['signal_data']['ATR'].iloc[-1]))
+    if take_profit_price <= float(position.current_price):
+        print(f'Average entry price of position: ', position.avg_entry_price)
+        print(f'Current asset price: ', position.current_price)
+        print(f"Take-profit level ({take_profit_price:.2f}) has been reached. executing sell order...")
+
+        best_bid, best_ask, spread = market_data.get_order_book()
+        limit_buffer = trading_logic.calculate_dynamic_limit_buffer(
+            spread,
+            price_data['signal_data']['ATR'].iloc[-1]
+        )
+        limit_price = best_ask + limit_buffer
+
+        limit_order_data = LimitOrderRequest(
+            symbol=TRADING_SYMBOL,
+            qty=float(position.qty) * 0.25,
+            side=OrderSide.SELL,
+            limit_price=limit_price,
+            time_in_force=TimeInForce.IOC
+        )
+
+        # trading_client.submit_order(order_data=limit_order_data)
+        print('Take-profit trade executed. Process complete.')
 
 
 # Schedule the bot to run every minute
